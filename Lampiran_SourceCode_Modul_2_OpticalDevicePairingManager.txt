@@ -1,0 +1,156 @@
+/*
+ * ============================================================================
+ * LAMPIRAN SOURCE CODE HAKI (PROGRAM KOMPUTER) - MODUL 2
+ * ============================================================================
+ * Judul Modul        : Sinkronisasi Konfigurasi & Pairing Perangkat Kios
+ *                      Tampilan Berbasis Optical QR-Code (Zero-Config)
+ * Nama Berkas        : OpticalDevicePairingManager.kt
+ * Bahasa Pemrograman : Kotlin (Android SDK & Google ML Kit Barcode Scanning)
+ * Afiliasi Penelitian: LP2M Universitas Negeri Makassar (UNM)
+ * Sifat Dokumen      : Lampiran Kode Sumber Penelitian Akademik (Steril Merek)
+ *
+ * PRINSIP KERJA UTAMA MODUL:
+ * 1. Mengatasi kendala konfigurasi perangkat kios tampilan tanpa papan ketik
+ *    (headless/Android TV) dengan mekanisme pemindaian optik QR-Code.
+ * 2. Menggunakan Google Code Scanner (on-device ML Kit) yang berjalan lokal
+ *    dengan fitur auto-zoom tanpa memerlukan alur izin kamera yang rumit.
+ * 3. Citra QR-Code didekode menjadi string JSON, lalu divalidasi keberadaan
+ *    tiga kunci wajib protokol handshake: "endpoint", "entity_id", dan "token".
+ * 4. Parameter yang valid disimpan secara persisten ke dalam SharedPreferences
+ *    (memori non-volatil privat aplikasi) agar perangkat tetap terhubung meski
+ *    mengalami muat ulang daya (reboot/mati listrik).
+ * ============================================================================
+ */
+
+package id.ac.unm.research.devicepairing
+
+// --- BAGIAN 1: IMPORT LIBRARY ANDROID, ML KIT SCANNER, & JSON ---
+// Mengimpor konteks aplikasi, penyimpanan lokal SharedPreferences, modul pemindai
+// barcode Google ML Kit, serta pengurai struktur data JSON.
+import android.content.Context
+import android.content.SharedPreferences
+import android.util.Log
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import org.json.JSONObject
+
+/**
+ * BAGIAN 2: DEKLARASI KELAS MANAJER PAIRING OPTIK
+ * Bertanggung jawab mengelola seluruh siklus pemindaian QR-Code, validasi
+ * skema payload konfigurasi, hingga penyimpanan status pairing perangkat.
+ */
+class OpticalDevicePairingManager(private val context: Context) {
+
+    // --- BAGIAN 2A: KONSTANTA KUNCI PENYIMPANAN PERSISTEN ---
+    // Mendefinisikan nama berkas SharedPreferences dan kunci-kunci parameter
+    // konfigurasi agar konsisten saat dibaca maupun ditulis ulang.
+    companion object {
+        private const val PREFS_NAME = "device_pairing_registry"
+        private const val KEY_ENDPOINT = "cfg_server_endpoint"
+        private const val KEY_ENTITY_ID = "cfg_entity_identifier"
+        private const val KEY_AUTH_TOKEN = "cfg_pairing_token"
+        private const val KEY_IS_PAIRED = "cfg_is_paired_status"
+        private const val TAG = "PairingManager"
+    }
+
+    // Inisialisasi penyimpanan lokal privat (MODE_PRIVATE: hanya dapat diakses aplikasi ini)
+    private val sharedPreferences: SharedPreferences =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    /**
+     * BAGIAN 3: INISIASI PEMINDAI OPTIK QR-CODE (ON-DEVICE ML KIT)
+     * Prinsip Kerja:
+     * Membangun opsi pemindai khusus format QR-Code dengan kemampuan auto-zoom,
+     * memanggil antarmuka pemindai sistem, lalu meneruskan hasil dekode string
+     * mentah ke fungsi validasi dan penyimpanan.
+     *
+     * @param onComplete Callback hasil proses pairing: (sukses: Boolean, pesan: String).
+     */
+    fun initiateOpticalScanner(onComplete: (Boolean, String) -> Unit) {
+        // Tahap 3.1: Konfigurasi filter format hanya untuk QR-Code & aktifkan auto-zoom
+        val scannerOptions = GmsBarcodeScannerOptions.Builder()
+            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+            .enableAutoZoom()
+            .build()
+
+        // Tahap 3.2: Dapatkan instansi klien pemindai ML Kit berbasis konteks perangkat
+        val scannerClient = GmsBarcodeScanning.getClient(context, scannerOptions)
+
+        // Tahap 3.3: Mulai pemindaian asinkron dan tangani event sukses/gagal
+        scannerClient.startScan()
+            .addOnSuccessListener { barcode ->
+                val rawValue = barcode.rawValue
+                if (!rawValue.isNullOrEmpty()) {
+                    // Teruskan string QR ke validator & penyimpan konfigurasi
+                    val success = parseAndPersistConfiguration(rawValue)
+                    if (success) {
+                        onComplete(true, "Konfigurasi perangkat berhasil disinkronkan.")
+                    } else {
+                        onComplete(false, "Format kode QR tidak sesuai skema valid.")
+                    }
+                } else {
+                    onComplete(false, "Citra QR kosong atau tidak terbaca.")
+                }
+            }
+            .addOnFailureListener { exception ->
+                Log.e(TAG, "Gagal memindai barcode optik: ${exception.message}")
+                onComplete(false, "Pemindaian dibatalkan atau terjadi kesalahan sensor.")
+            }
+    }
+
+    /**
+     * BAGIAN 4: VALIDASI SKEMA JSON & PENYIMPANAN NON-VOLATIL
+     * Prinsip Kerja:
+     * Mengubah string hasil pindaian menjadi JSONObject, memverifikasi kelengkapan
+     * kunci wajib ("endpoint", "entity_id", "token"), lalu menuliskannya ke
+     * SharedPreferences secara atomik menggunakan apply().
+     *
+     * @param qrDataString Teks mentah hasil dekode QR-Code.
+     * @return true jika valid dan berhasil disimpan; false jika skema tidak sesuai.
+     */
+    private fun parseAndPersistConfiguration(qrDataString: String): Boolean {
+        return try {
+            val jsonObject = JSONObject(qrDataString)
+
+            // Tahap 4.1: Validasi keberadaan tiga kunci wajib protokol handshake
+            if (!jsonObject.has("endpoint") ||
+                !jsonObject.has("entity_id") ||
+                !jsonObject.has("token")
+            ) {
+                return false
+            }
+
+            // Tahap 4.2: Ekstraksi nilai parameter konfigurasi
+            val endpoint = jsonObject.getString("endpoint")
+            val entityId = jsonObject.getString("entity_id")
+            val token = jsonObject.getString("token")
+
+            // Tahap 4.3: Simpan konfigurasi secara persisten ke memori non-volatil
+            sharedPreferences.edit().apply {
+                putString(KEY_ENDPOINT, endpoint)
+                putString(KEY_ENTITY_ID, entityId)
+                putString(KEY_AUTH_TOKEN, token)
+                putBoolean(KEY_IS_PAIRED, true)
+                apply()
+            }
+
+            Log.i(TAG, "Pairing Berhasil: Endpoint=$endpoint, EntityID=$entityId")
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Kesalahan parsing payload pairing: ${e.message}")
+            false
+        }
+    }
+
+    /**
+     * BAGIAN 5: METODE AKSESOR STATUS & PARAMETER PAIRING
+     * Digunakan oleh modul tampilan kios saat startup untuk memeriksa apakah
+     * perangkat sudah terkonfigurasi dan mengambil URL peladen tujuan.
+     */
+    fun isDeviceConfigured(): Boolean = sharedPreferences.getBoolean(KEY_IS_PAIRED, false)
+
+    fun getServerEndpoint(): String? = sharedPreferences.getString(KEY_ENDPOINT, null)
+
+    fun getEntityIdentifier(): String? = sharedPreferences.getString(KEY_ENTITY_ID, null)
+}
